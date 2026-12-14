@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Offline, non-destructive recovery from the NAS retained-deletion area.
+
+Configuration:
+  NAS_ROOT                 Required local NAS root directory
+  SYNC_STATUS_DIR          Optional state/lock directory (defaults to NAS_ROOT/.sync-status)
+"""
+import fcntl
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+NAS = os.environ.get("NAS_ROOT")
+if NAS:
+    NAS = os.path.abspath(NAS)
+STATUS = os.environ.get("SYNC_STATUS_DIR")
+if STATUS:
+    STATUS = os.path.abspath(STATUS)
+elif NAS:
+    STATUS = os.path.join(NAS, ".sync-status")
+STATE = os.path.join(STATUS, "sync-state.json") if STATUS else ""
+LOCK = os.path.join(STATUS, "sync.lock") if STATUS else ""
+RESTORED = "restored items"
+
+
+def safe_relative(value):
+    if not isinstance(value, str) or not value or value.startswith("/"):
+        raise RuntimeError("Invalid relative path: " + repr(value))
+    parts = value.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise RuntimeError("Unsafe relative path: " + repr(value))
+    return value
+
+
+def checked_path(relative):
+    relative = safe_relative(relative)
+    root = os.path.abspath(NAS)
+    if os.path.islink(root) or not os.path.isdir(root):
+        raise RuntimeError("NAS root missing or unsafe")
+    full = os.path.abspath(os.path.join(root, *relative.split("/")))
+    if os.path.commonpath([root, full]) != root:
+        raise RuntimeError("Path escapes NAS")
+    current = root
+    for part in relative.split("/"):
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise RuntimeError("Symlink path is not allowed: " + current)
+    return full
+
+
+def ensure_directory(path):
+    os.makedirs(path, mode=0o2770, exist_ok=True)
+    if os.path.islink(path) or not os.path.isdir(path):
+        raise RuntimeError("Unsafe directory: " + path)
+
+
+def load_state():
+    with open(STATE, encoding="utf-8") as f:
+        state = json.load(f)
+    if state.get("schema_version") not in (1, 2):
+        raise RuntimeError("Unsupported sync-state schema")
+    if not isinstance(state.get("files"), dict):
+        raise RuntimeError("Invalid file state")
+    if not isinstance(state.get("folders", {}), dict):
+        raise RuntimeError("Invalid folder state")
+    return state
+
+
+def list_deleted(state):
+    print("DELETED FILES")
+    for did, rec in sorted(state["files"].items(), key=lambda x: x[1].get("source_path", "")):
+        if rec.get("status") == "deleted":
+            print(f"  file    {did}  {rec.get('source_path')}  -> {rec.get('deleted_path')}")
+    print("DELETED FOLDERS")
+    for did, rec in sorted(state.get("folders", {}).items(), key=lambda x: x[1].get("source_path", "")):
+        if rec.get("status") == "deleted":
+            role = "root" if rec.get("deletion_root_id", did) == did else "inside deleted folder group"
+            print(f"  folder  {did}  [{role}]  {rec.get('source_path')}  -> {rec.get('deleted_path')}")
+
+
+def copy_file_exclusive(source, destination):
+    if os.path.islink(source) or not os.path.isfile(source):
+        raise RuntimeError("Source is not a regular file: " + source)
+    ensure_directory(os.path.dirname(destination))
+    if os.path.lexists(destination):
+        raise RuntimeError("Restore destination already exists; nothing overwritten: " + destination)
+    fd, temp = tempfile.mkstemp(prefix=".nas-restore-", dir=os.path.dirname(destination))
+    try:
+        with os.fdopen(fd, "wb") as out, open(source, "rb") as inp:
+            shutil.copyfileobj(inp, out)
+            out.flush()
+            os.fsync(out.fileno())
+        shutil.copystat(source, temp, follow_symlinks=False)
+        os.link(temp, destination)
+    finally:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+
+
+def restore_file(state, drive_id):
+    rec = state["files"].get(drive_id)
+    if not rec or rec.get("status") != "deleted":
+        raise RuntimeError("No deleted file record found for ID " + drive_id)
+    source_rel = rec.get("deleted_path")
+    target_rel = os.path.join(RESTORED, safe_relative(rec.get("target_path", "")))
+    source = checked_path(source_rel)
+    destination = checked_path(target_rel)
+    copy_file_exclusive(source, destination)
+    print("Restored copy:", destination)
+    print("Sync state and retention timer were not changed.")
+
+
+def is_within(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def restore_folder(state, drive_id):
+    folders = state.get("folders", {})
+    root_rec = folders.get(drive_id)
+    if not root_rec or root_rec.get("status") != "deleted":
+        raise RuntimeError("No deleted folder record found for ID " + drive_id)
+
+    source_root_rel = safe_relative(root_rec.get("deleted_path", ""))
+    target_root_rel = safe_relative(root_rec.get("target_path", ""))
+    source_root = checked_path(source_root_rel)
+    if os.path.islink(source_root) or not os.path.isdir(source_root):
+        raise RuntimeError("Retained folder source is missing or unsafe: " + source_root)
+
+    # Build the restore manifest from tracked records. Deleted filenames are
+    # mapped back to their original target_path names, not copied with [DELETED].
+    folder_manifest = []
+    for fid, rec in folders.items():
+        deleted = rec.get("deleted_path")
+        if rec.get("status") == "deleted" and deleted and is_within(deleted, source_root_rel):
+            suffix = rec.get("target_path")
+            folder_manifest.append((deleted, suffix))
+
+    file_manifest = []
+    for fid, rec in state["files"].items():
+        deleted = rec.get("deleted_path")
+        if rec.get("status") == "deleted" and deleted and is_within(deleted, source_root_rel):
+            file_manifest.append((fid, deleted, rec.get("target_path")))
+
+    expected_sources = {os.path.abspath(checked_path(deleted)) for _, deleted, _ in file_manifest}
+    discovered_sources = set()
+    for base, dirs, files in os.walk(source_root, topdown=True, followlinks=False):
+        if os.path.islink(base):
+            raise RuntimeError("Symlink in retained folder: " + base)
+        for name in list(dirs):
+            child = os.path.join(base, name)
+            if os.path.islink(child):
+                raise RuntimeError("Symlink in retained folder: " + child)
+        for name in files:
+            child = os.path.abspath(os.path.join(base, name))
+            if os.path.islink(child) or not os.path.isfile(child):
+                raise RuntimeError("Unsafe object in retained folder: " + child)
+            discovered_sources.add(child)
+    untracked = discovered_sources - expected_sources
+    missing = expected_sources - discovered_sources
+    if untracked:
+        raise RuntimeError("Untracked file blocks folder restoration: " + sorted(untracked)[0])
+    if missing:
+        raise RuntimeError("Tracked retained file is missing: " + sorted(missing)[0])
+
+    # Preflight every destination before copying anything.
+    dest_dirs = {os.path.join(RESTORED, target) for _, target in folder_manifest}
+    dest_dirs.add(os.path.join(RESTORED, target_root_rel))
+    file_pairs = []
+    for _, deleted, target in file_manifest:
+        source = checked_path(deleted)
+        destination = checked_path(os.path.join(RESTORED, safe_relative(target)))
+        if os.path.lexists(destination):
+            raise RuntimeError("Restore destination already exists; nothing overwritten: " + destination)
+        file_pairs.append((source, destination))
+
+    for relative_dir in sorted(dest_dirs, key=lambda x: (x.count(os.sep), x)):
+        ensure_directory(checked_path(relative_dir))
+    for source, destination in file_pairs:
+        copy_file_exclusive(source, destination)
+
+    print("Restored folder tree:", checked_path(os.path.join(RESTORED, target_root_rel)))
+    print("Files restored:", len(file_pairs))
+    print("Sync state and retention timers were not changed.")
+
+
+def usage():
+    print("""Usage:
+  NAS_ROOT=/path/to/nas nas-restore list
+  NAS_ROOT=/path/to/nas nas-restore file DRIVE_ID
+  NAS_ROOT=/path/to/nas nas-restore folder DRIVE_ID
+
+Manual restorations are copied under:
+  <NAS_ROOT>/restored items/
+
+This utility does not contact Google Drive and does not modify sync-state.json.
+""")
+
+
+def main():
+    if len(sys.argv) < 2:
+        usage()
+        return 2
+    if not NAS:
+        raise RuntimeError("NAS_ROOT is required")
+    if not STATUS:
+        raise RuntimeError("SYNC_STATUS_DIR could not be determined")
+    ensure_directory(os.path.join(NAS, RESTORED))
+    with open(LOCK, "a") as lockfile:
+        try:
+            fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("A sync or restore operation is already running")
+        state = load_state()
+        command = sys.argv[1]
+        if command == "list" and len(sys.argv) == 2:
+            list_deleted(state)
+        elif command == "file" and len(sys.argv) == 3:
+            restore_file(state, sys.argv[2])
+        elif command == "folder" and len(sys.argv) == 3:
+            restore_folder(state, sys.argv[2])
+        else:
+            usage()
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print("nas-restore: ERROR:", exc, file=sys.stderr)
+        sys.exit(1)
